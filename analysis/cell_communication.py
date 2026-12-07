@@ -24,26 +24,37 @@ def _truncate_name(name: str, max_len: int = 30) -> str:
     return name[:max_len] + "..." if len(name) > max_len else name
 
 
-def _plot_ligrec_dotplot(sig_df, save_path: str, top_n: int = 50, filename: str = "ligrec_dotplot.png"):
-    """상위 N개 L-R 상호작용 커스텀 dotplot"""
+def _plot_ligrec_dotplot(
+    sig_df,
+    save_path: str,
+    min_pvalue: float,
+    top_n: int = 50,
+    filename: str = "ligrec_dotplot.png",
+):
+    """상위 N개 L-R 상호작용 커스텀 dotplot
+
+    min_pvalue: 순열 검정 해상도(1/n_perms). p=0을 이 값으로 올려 색 스케일 쏠림을 막는다.
+    """
     top = sig_df.nsmallest(top_n, "pvalue").copy()
     top["lr_pair"] = top["ligand"] + " → " + top["receptor"]
-    top["cell_pair"] = top["source"].apply(_truncate_name) + " → " + top["target"].apply(_truncate_name)
+    # 잘린 라벨이 겹쳐도 서로 다른 셀 쌍이 한 열로 합쳐지지 않도록 원래 이름으로 위치를 정한다
+    top["cell_pair_key"] = list(zip(top["source"].astype(str), top["target"].astype(str)))
 
     lr_pairs = top["lr_pair"].unique()
-    cell_pairs = top["cell_pair"].unique()
+    cell_pair_keys = list(dict.fromkeys(top["cell_pair_key"]))
 
-    if len(lr_pairs) == 0 or len(cell_pairs) == 0:
+    if len(lr_pairs) == 0 or len(cell_pair_keys) == 0:
         return
 
     lr_to_idx = {lr: i for i, lr in enumerate(lr_pairs)}
-    cp_to_idx = {cp: i for i, cp in enumerate(cell_pairs)}
+    cp_to_idx = {cp: i for i, cp in enumerate(cell_pair_keys)}
+    cell_pair_labels = [f"{_truncate_name(s)} → {_truncate_name(t)}" for s, t in cell_pair_keys]
 
-    fig_w = max(10, len(cell_pairs) * 0.8 + 3)
+    fig_w = max(10, len(cell_pair_keys) * 0.8 + 3)
     fig_h = max(6, len(lr_pairs) * 0.25 + 2)
     fig, ax = plt.subplots(figsize=(fig_w, fig_h))
 
-    neg_log_p = -np.log10(top["pvalue"].clip(lower=1e-300))
+    neg_log_p = -np.log10(top["pvalue"].clip(lower=min_pvalue))
     mean_vals = top["mean_expression"]
     size_min, size_max = 20, 300
     if mean_vals.max() > mean_vals.min():
@@ -52,7 +63,7 @@ def _plot_ligrec_dotplot(sig_df, save_path: str, top_n: int = 50, filename: str 
         sizes = (size_min + size_max) / 2
 
     sc_plot = ax.scatter(
-        [cp_to_idx[cp] for cp in top["cell_pair"]],
+        [cp_to_idx[cp] for cp in top["cell_pair_key"]],
         [lr_to_idx[lr] for lr in top["lr_pair"]],
         s=sizes,
         c=neg_log_p,
@@ -62,8 +73,8 @@ def _plot_ligrec_dotplot(sig_df, save_path: str, top_n: int = 50, filename: str 
         alpha=0.85,
     )
 
-    ax.set_xticks(range(len(cell_pairs)))
-    ax.set_xticklabels(cell_pairs, rotation=45, ha="right", fontsize=7)
+    ax.set_xticks(range(len(cell_pair_labels)))
+    ax.set_xticklabels(cell_pair_labels, rotation=45, ha="right", fontsize=7)
     ax.set_yticks(range(len(lr_pairs)))
     ax.set_yticklabels(lr_pairs, fontsize=7)
     ax.set_xlabel("Cell Type Pair (Source → Target)")
@@ -164,6 +175,8 @@ def cellcell_communication(
         pvalue_threshold = CELL_COMMUNICATION["pvalue_threshold"]
     if top_n_interactions is None:
         top_n_interactions = CELL_COMMUNICATION["top_n_interactions"]
+    if top_n_interactions < 1:
+        raise ValueError(f"top_n_interactions must be >= 1, got {top_n_interactions}")
 
     # 1. groupby 확인
     if groupby is None:
@@ -237,12 +250,11 @@ def cellcell_communication(
     # 4. 시각화
     # 4-1. 커스텀 Dotplot (페이지 분할)
     print("[CellComm] Generating dotplots...")
-    sorted_df = sig_df.sort_values("pvalue")
-    n_pages = ceil(len(sorted_df) / top_n_interactions)
+    n_pages = ceil(len(sig_df) / top_n_interactions)
     for page in range(n_pages):
-        chunk = sorted_df.iloc[page * top_n_interactions : (page + 1) * top_n_interactions]
+        chunk = sig_df.iloc[page * top_n_interactions : (page + 1) * top_n_interactions]
         filename = f"ligrec_dotplot_{page + 1}.png"
-        _plot_ligrec_dotplot(chunk, save_path, top_n=len(chunk), filename=filename)
+        _plot_ligrec_dotplot(chunk, save_path, min_pvalue=1 / n_perms, top_n=len(chunk), filename=filename)
     print(f"[CellComm] Generated {n_pages} dotplot page(s)")
 
     # 4-2. 상호작용 히트맵

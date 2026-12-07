@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 
 from config.defaults import CELL_PROPORTION
 from core.neighbors import detect_cluster_key, ensure_umap
-from plotting.utils import save_figure
+from plotting.utils import save_figure, available_embeddings, embedding_filename
 
 
 def cell_proportion_analysis(
@@ -134,18 +134,19 @@ def cell_proportion_analysis(
         ax.set_title("Cell Proportion")
         save_figure(fig, save_path, "cell_proportion_bar.png")
 
-    # 3-3. UMAP 참고 시각화
-    print("[CellProportion] Generating UMAP plots...")
+    # 3-3. 2D 지도(UMAP, FloDR) 참고 시각화
+    print("[CellProportion] Generating embedding plots...")
     ensure_umap(adata)
 
-    fig, ax = plt.subplots(figsize=(10, 8))
-    sc.pl.umap(adata, color=groupby, show=False, ax=ax, legend_loc="right margin")
-    save_figure(fig, save_path, "umap_celltype.png")
-
-    if batch_key is not None:
+    for basis in available_embeddings(adata):
         fig, ax = plt.subplots(figsize=(10, 8))
-        sc.pl.umap(adata, color=batch_key, show=False, ax=ax, legend_loc="right margin")
-        save_figure(fig, save_path, "umap_sample.png")
+        sc.pl.embedding(adata, basis=basis, color=groupby, show=False, ax=ax, legend_loc="right margin")
+        save_figure(fig, save_path, embedding_filename("umap_celltype.png", basis))
+
+        if batch_key is not None:
+            fig, ax = plt.subplots(figsize=(10, 8))
+            sc.pl.embedding(adata, basis=basis, color=batch_key, show=False, ax=ax, legend_loc="right margin")
+            save_figure(fig, save_path, embedding_filename("umap_sample.png", basis))
 
     print(f"[CellProportion] Complete. Results: {save_path}")
     return adata

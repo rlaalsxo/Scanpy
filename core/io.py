@@ -12,7 +12,9 @@ import shutil
 import tempfile
 import tarfile
 import zipfile
+from typing import NamedTuple
 
+import anndata
 import numpy as np
 import pandas as pd
 import scanpy as sc
@@ -138,27 +140,52 @@ def _extract_tar(path: str) -> str:
     return tmp
 
 
-def _extract_zip(path: str, dest: str = None) -> str:
-    """zip 파일 추출 (중첩 zip 포함, 같은 위치에 평탄화). 추출된 디렉토리 반환"""
-    dest = dest or tempfile.mkdtemp()
+MAX_NESTED_ZIP_DEPTH = 5
+
+
+def _extract_zip(path: str) -> str:
+    """zip 파일 추출 (최상위의 중첩 zip은 풀고 삭제해 같은 위치에 평탄화). 추출된 디렉토리 반환"""
+    dest = tempfile.mkdtemp()
     with zipfile.ZipFile(path) as zf:
         zf.extractall(path=dest)
-    for f in os.listdir(dest):
-        p = os.path.join(dest, f)
-        if os.path.isfile(p) and zipfile.is_zipfile(p):
-            _extract_zip(p, dest)
-    return dest
+
+    # 풀린 중첩 zip을 남겨 두면 다음 탐색에서 다시 잡히므로 풀자마자 삭제한다
+    for _ in range(MAX_NESTED_ZIP_DEPTH):
+        nested = [
+            p for p in (os.path.join(dest, f) for f in sorted(os.listdir(dest)))
+            if os.path.isfile(p) and zipfile.is_zipfile(p)
+        ]
+        if not nested:
+            return dest
+        for p in nested:
+            with zipfile.ZipFile(p) as zf:
+                zf.extractall(path=dest)
+            os.remove(p)
+
+    raise ValueError(f"중첩 zip 깊이가 {MAX_NESTED_ZIP_DEPTH}을 넘습니다: {path}")
+
+
+BD_SUBSET_NAME_MARKERS = ("unfiltered", "multiplet", "undetermined", "sampletag")
+
+
+def _is_bd_subset_file(path: str) -> bool:
+    """메인 표와 같은 세포를 다시 담은 BD 서브셋 출력(Unfiltered, 태그별, Multiplet 등)인지 판별"""
+    # BD는 "Sample_Tag01"처럼 밑줄을 넣어 명명하므로 밑줄을 지우고 비교한다
+    name = os.path.basename(path).lower().replace("_", "")
+    return any(marker in name for marker in BD_SUBSET_NAME_MARKERS)
 
 
 def _find_main_bd_zip(root: str) -> str:
-    """BD Rhapsody Seven Bridges 번들에서 메인(filtered) RSEC_MolsPerCell_MEX.zip 하나를 선택
-
-    Unfiltered / Multiplet_and_Undetermined / SampleTagNN_mm 서브셋 zip은 제외한다.
-    """
+    """BD Rhapsody Seven Bridges 번들에서 메인(filtered) RSEC_MolsPerCell_MEX.zip 하나를 선택"""
     candidates = glob.glob(os.path.join(root, "**", "*RSEC_MolsPerCell_MEX.zip"), recursive=True)
-    exclude = ("unfiltered", "multiplet", "undetermined", "sampletag")
-    main = [c for c in candidates if not any(x in os.path.basename(c).lower() for x in exclude)]
-    return main[0] if main else None
+    main = sorted(c for c in candidates if not _is_bd_subset_file(c))
+    if not main:
+        return None
+    if len(main) > 1:
+        ignored = ", ".join(os.path.basename(c) for c in main[1:])
+        print(f"[IO] WARNING: 메인 MEX zip이 {len(main)}개입니다. "
+              f"{os.path.basename(main[0])}만 로드하고 나머지는 무시합니다: {ignored}")
+    return main[0]
 
 
 def _get_obs_name(style: str, sample_id: str, barcode: str) -> str:
@@ -172,6 +199,158 @@ def _get_obs_name(style: str, sample_id: str, barcode: str) -> str:
     raise ValueError(f"Invalid obs_name_style: {style}")
 
 
+class _TenxSource(NamedTuple):
+    """탐색된 10x 샘플 하나"""
+    sample_id: str
+    kind: str              # "mex_dir" | "mex_prefixed" | "h5"
+    path: str              # mex_*: 디렉토리, h5: 파일
+    files: tuple = ()      # mex_prefixed: 이 샘플에 속한 파일명
+
+
+# 파일명 앞에 샘플 접두사가 붙을 수 있다 (GEO: "GSM123_S1_barcodes.tsv.gz")
+_MEX_FILE_RE = re.compile(
+    r"^(?P<prefix>.*?)[._-]?(?P<kind>barcodes|features|genes|matrix)\.(?:tsv|mtx)(?:\.gz)?$"
+)
+# 샘플 이름이 아닌 Cell Ranger 출력 구조 폴더 (v2: filtered_gene_bc_matrices/<genome>/)
+_CELLRANGER_LAYOUT_DIRS = {
+    "outs", "per_sample_outs", "count",
+    "filtered_feature_bc_matrix", "sample_filtered_feature_bc_matrix", "filtered_gene_bc_matrices",
+}
+_FILTERED_H5_SUFFIX_RE = re.compile(
+    r"[._-]?(?:sample_)?filtered_(?:feature_bc_matrix|gene_bc_matrices(?:_h5)?)$"
+)
+# raw 행렬은 빈 droplet까지 포함하므로 filtered와 함께 있어도 읽지 않는다
+_RAW_MATRIX_MARKERS = ("raw_feature_bc_matrix", "raw_gene_bc_matrices")
+
+
+def _is_ignored_entry(name: str) -> bool:
+    """macOS tar 부산물(__MACOSX, ._*)과 숨김 파일"""
+    return name.startswith(".") or name == "__MACOSX"
+
+
+def _is_raw_matrix(name: str) -> bool:
+    lower = name.lower()
+    return any(marker in lower for marker in _RAW_MATRIX_MARKERS)
+
+
+def _is_10x_h5(path: str) -> bool:
+    """10x 카운트 행렬 HDF5인지 구조로 판별 (molecule_info.h5 등 제외)"""
+    import h5py
+
+    try:
+        with h5py.File(path, "r") as f:
+            if "matrix" in f:  # Cell Ranger v3+
+                return True
+            # Cell Ranger v2: 게놈별 그룹
+            return any(
+                isinstance(group, h5py.Group) and {"barcodes", "genes", "data"} <= set(group.keys())
+                for group in f.values()
+            )
+    except OSError:  # HDF5가 아닌 파일
+        return False
+
+
+def _has_sibling_mex_dir(h5_path: str) -> bool:
+    """outs/filtered_feature_bc_matrix.h5 옆에 같은 행렬의 MEX 폴더가 있는지 (중복 로딩 방지)"""
+    stem = os.path.splitext(h5_path)[0]
+    candidates = {stem, re.sub(r"_h5$", "", stem)}
+    return any(os.path.isdir(c) for c in candidates)
+
+
+def _sample_id_from_path(path: str, root: str) -> str:
+    """Cell Ranger 구조 폴더를 건너뛰고 데이터에 가장 가까운 폴더/파일 이름을 샘플 ID로 사용"""
+    rel = os.path.relpath(path, root)
+    parts = [] if rel == "." else rel.split(os.sep)
+    if parts and os.path.isfile(path):
+        parts[-1] = _FILTERED_H5_SUFFIX_RE.sub("", os.path.splitext(parts[-1])[0])
+
+    kept = [
+        part for i, part in enumerate(parts)
+        if part
+        and part not in _CELLRANGER_LAYOUT_DIRS
+        and not (i > 0 and parts[i - 1] == "filtered_gene_bc_matrices")
+    ]
+    return kept[-1] if kept else os.path.basename(os.path.normpath(root))
+
+
+def _mex_sources_in_dir(dirpath: str, filenames: list, root: str) -> list:
+    """한 디렉토리의 MEX 파일을 접두사별로 묶어 샘플 목록으로 반환"""
+    groups = {}
+    for name in filenames:
+        m = _MEX_FILE_RE.match(name)
+        if m:
+            groups.setdefault(m.group("prefix"), []).append((m.group("kind"), name))
+
+    sources = []
+    for prefix, members in sorted(groups.items()):
+        kinds = {kind for kind, _ in members}
+        if not ({"matrix", "barcodes"} <= kinds and kinds & {"features", "genes"}):
+            continue
+        if prefix:
+            sources.append(_TenxSource(prefix, "mex_prefixed", dirpath, tuple(n for _, n in members)))
+        else:
+            sources.append(_TenxSource(_sample_id_from_path(dirpath, root), "mex_dir", dirpath))
+    return sources
+
+
+def _discover_10x_sources(root: str) -> tuple:
+    """root 아래를 재귀 탐색해 (filtered 10x 샘플 목록, 건너뛴 raw 행렬 경로 목록)을 반환
+
+    지원: MEX 폴더(Cell Ranger outs 중첩 포함), 접두사 붙은 MEX 파일(GEO), 10x .h5.
+    """
+    sources, skipped_raw = [], []
+    for dirpath, dirnames, filenames in os.walk(root):
+        skipped_raw += [os.path.join(dirpath, d) for d in dirnames if _is_raw_matrix(d)]
+        dirnames[:] = sorted(d for d in dirnames if not _is_ignored_entry(d) and not _is_raw_matrix(d))
+        names = sorted(f for f in filenames if not _is_ignored_entry(f))
+
+        sources += _mex_sources_in_dir(dirpath, names, root)
+
+        for name in names:
+            if not name.lower().endswith(".h5"):
+                continue
+            path = os.path.join(dirpath, name)
+            if _is_raw_matrix(name):
+                skipped_raw.append(path)
+            elif _has_sibling_mex_dir(path):
+                continue
+            elif _is_10x_h5(path):
+                sources.append(_TenxSource(_sample_id_from_path(path, root), "h5", path))
+            else:
+                print(f"[IO] Skipping non-10x HDF5 file: {name}")
+    return sources, skipped_raw
+
+
+def _read_10x_source(source: _TenxSource, staging_dir: str) -> sc.AnnData:
+    """탐색된 10x 샘플 하나를 AnnData로 읽는다"""
+    if source.kind == "h5":
+        adata = sc.read_10x_h5(source.path)
+        adata.var_names_make_unique()
+        return adata
+
+    mex_dir = source.path
+    if source.kind == "mex_prefixed":
+        # 접두사 파일을 표준 이름으로 바꾸기 위해 샘플별 폴더로 복사한다
+        mex_dir = tempfile.mkdtemp(dir=staging_dir)
+        for name in source.files:
+            shutil.copy(os.path.join(source.path, name), os.path.join(mex_dir, name))
+
+    standardize_filenames(mex_dir)
+    return sc.read_10x_mtx(mex_dir, var_names="gene_symbols")
+
+
+def _merge_samples(data_list: list) -> sc.AnnData:
+    """샘플별 AnnData 병합
+
+    anndata 0.12에서 제거된 AnnData.concatenate의 기본 동작(inner join, "batch" 컬럼,
+    obs_names에 "-<batch>" 접미사)을 그대로 따른다.
+    """
+    if len(data_list) == 1:
+        return data_list[0]
+    keys = [str(i) for i in range(len(data_list))]
+    return anndata.concat(data_list, join="inner", label="batch", keys=keys, index_unique="-", merge="same")
+
+
 def load_10x_data(
     parent_dir: str,
     sample_names: list = None,
@@ -183,9 +362,11 @@ def load_10x_data(
     Parameters
     ----------
     parent_dir : str
-        샘플 폴더들이 있는 상위 디렉토리 또는 tar 파일 경로
+        데이터 디렉토리 또는 tar 파일 경로. 하위 폴더를 재귀 탐색하며
+        MEX 폴더(Cell Ranger outs 구조 포함), 접두사 붙은 MEX 파일(GEO), 10x .h5를 읽는다.
+        raw 행렬은 건너뛴다.
     sample_names : list, optional
-        샘플 이름 리스트 (없으면 인덱스 사용)
+        샘플 이름 리스트 (경로 정렬 순서와 대응, 없으면 인덱스 사용)
     obs_name_style : str
         obs_names 생성 방식 ("folder_barcode", "uuid", "barcode_only")
 
@@ -198,71 +379,45 @@ def load_10x_data(
     if parent_dir.endswith(".tar") or parent_dir.endswith(".tar.gz"):
         parent_dir = _extract_tar(parent_dir)
 
-    entries = os.listdir(parent_dir)
-    full = [os.path.join(parent_dir, x) for x in entries]
-    is_flat = all(os.path.isfile(p) for p in full)
+    sources, skipped_raw = _discover_10x_sources(parent_dir)
+    if not sources:
+        raw_note = f" (raw 행렬 {len(skipped_raw)}개는 사용하지 않음)" if skipped_raw else ""
+        raise FileNotFoundError(
+            f"10x filtered 데이터를 찾을 수 없습니다: {parent_dir}{raw_note}\n"
+            "Expected: barcodes/features(genes)/matrix MEX 파일 또는 filtered_feature_bc_matrix.h5"
+        )
+    print(f"[IO] Found {len(sources)} 10x sample(s)")
 
+    staging_dir = tempfile.mkdtemp()
     data_list = []
-
-    if is_flat:
-        # 플랫 구조: 파일명에서 샘플 ID 추출
-        samp = {}
-        for f in entries:
-            m = re.match(r"(.+?)[._-](barcodes|features|genes|matrix).*", f)
-            if m:
-                samp.setdefault(m.group(1), []).append(f)
-
-        if samp:
-            tmp = tempfile.mkdtemp()
-            for idx, (sid, files) in enumerate(samp.items()):
-                path = os.path.join(tmp, sid)
-                os.makedirs(path, exist_ok=True)
-                for f in files:
-                    shutil.copy(os.path.join(parent_dir, f), os.path.join(path, f))
-
-                standardize_filenames(path)
-                ad = sc.read_10x_mtx(path, var_names="gene_symbols")
-                ad.obs_names = [_get_obs_name(obs_name_style, sid, bc) for bc in ad.obs_names]
-                ad.obs["sample"] = sample_names[idx] if sample_names else str(idx)
-                data_list.append(ad)
-        else:
-            standardize_filenames(parent_dir)
-            ad = sc.read_10x_mtx(parent_dir, var_names="gene_symbols")
-            sid = os.path.basename(parent_dir.rstrip("/"))
-            ad.obs_names = [_get_obs_name(obs_name_style, sid, bc) for bc in ad.obs_names]
-            ad.obs["sample"] = sample_names[0] if sample_names else "0"
-            data_list.append(ad)
-    else:
-        # 폴더 구조
-        folders = [os.path.join(parent_dir, d) for d in entries
-                   if os.path.isdir(os.path.join(parent_dir, d))]
-
-        for idx, d in enumerate(folders):
-            sid = os.path.basename(d)
-            standardize_filenames(d)
-            ad = sc.read_10x_mtx(d, var_names="gene_symbols")
-            ad.obs_names = [_get_obs_name(obs_name_style, sid, bc) for bc in ad.obs_names]
-            ad.obs["sample"] = sample_names[idx] if sample_names else str(idx)
-            data_list.append(ad)
+    for idx, source in enumerate(sources):
+        print(f"[IO] Loading {source.sample_id} ({source.kind}): {source.path}")
+        ad = _read_10x_source(source, staging_dir)
+        ad.obs_names = [_get_obs_name(obs_name_style, source.sample_id, bc) for bc in ad.obs_names]
+        ad.obs["sample"] = sample_names[idx] if sample_names else str(idx)
+        data_list.append(ad)
 
     # 합치기
-    if len(data_list) > 1:
-        adata = data_list[0].concatenate(*data_list[1:], batch_key="batch")
-    else:
-        adata = data_list[0]
+    adata = _merge_samples(data_list)
 
     return adata
 
 
 def _find_bd_csv(parent_dir: str) -> list:
-    """BD Rhapsody 발현 매트릭스 CSV 파일 탐색 (재귀, 압축/비압축 모두)"""
-    for ext in ["*.csv", "*.csv.gz"]:
-        pat = f"*_MolsPerCell{ext}"
-        found = glob.glob(os.path.join(parent_dir, "**", pat), recursive=True)
-        if not found:
-            found = glob.glob(os.path.join(parent_dir, pat))
+    """BD Rhapsody 발현 매트릭스 CSV 파일 탐색 (재귀, 압축/비압축 모두)
+
+    RSEC 표만 사용한다. DBEC 표와 서브셋 표는 같은 세포를 다시 담고 있어 함께 읽으면 세포가 중복된다.
+    RSEC 표가 없을 때만 RSEC/DBEC 표기가 없는 *_MolsPerCell 표를 사용한다.
+    """
+    for ext in ["csv", "csv.gz"]:
+        found = glob.glob(os.path.join(parent_dir, "**", f"*_MolsPerCell.{ext}"), recursive=True)
+        found = [
+            f for f in found
+            if not _is_bd_subset_file(f) and "dbec_molspercell" not in os.path.basename(f).lower()
+        ]
+        rsec = [f for f in found if "rsec_molspercell" in os.path.basename(f).lower()]
         if found:
-            return sorted(found)
+            return sorted(rsec or found)
     return []
 
 
@@ -304,14 +459,15 @@ def _apply_sample_tag_filter(adata: sc.AnnData, parent_dir: str, cell_index_pref
     """
     tag_files = []
     for ext in ["*.csv", "*.csv.gz"]:
-        tag_files = glob.glob(os.path.join(parent_dir, "**", f"*Sample_Tag_Calls{ext}"), recursive=True)
-        if not tag_files:
-            tag_files = glob.glob(os.path.join(parent_dir, f"*Sample_Tag_Calls{ext}"))
+        tag_files = sorted(glob.glob(os.path.join(parent_dir, "**", f"*Sample_Tag_Calls{ext}"), recursive=True))
         if tag_files:
             break
 
     if not tag_files:
         return adata
+    if len(tag_files) > 1:
+        print(f"[IO] WARNING: Sample_Tag_Calls 파일이 {len(tag_files)}개입니다. "
+              f"{os.path.basename(tag_files[0])}만 사용합니다")
 
     skip, sep = _detect_bd_csv_params(tag_files[0])
     tags = pd.read_csv(tag_files[0], index_col=0, compression="infer", skiprows=skip, sep=sep)
@@ -325,19 +481,23 @@ def _apply_sample_tag_filter(adata: sc.AnnData, parent_dir: str, cell_index_pref
     if not tag_col:
         return adata
 
-    tags = tags[~tags[tag_col].isin(["Multiplet", "Undetermined"])]
-    common_idx = adata.obs.index.intersection(
-        pd.Index([f"{cell_index_prefix}{i}" for i in tags.index.astype(str)])
-    )
+    tag_obs_names = pd.Index([f"{cell_index_prefix}{i}" for i in tags.index.astype(str)])
+    is_excluded = tags[tag_col].isin(["Multiplet", "Undetermined"]).to_numpy()
+    common_idx = adata.obs.index.intersection(tag_obs_names[~is_excluded])
     if len(common_idx) == 0:
         return adata
 
     filtered = adata[common_idx].copy()
-    tag_map = {f"{cell_index_prefix}{str(i)}": t for i, t in zip(tags.index, tags[tag_col])}
+    tag_map = dict(zip(tag_obs_names, tags[tag_col]))
     filtered.obs["sample"] = [tag_map[ci] for ci in filtered.obs_names]
-    n_removed = adata.n_obs - filtered.n_obs
-    if n_removed > 0:
-        print(f"[IO] Removed {n_removed} Multiplet/Undetermined cells")
+
+    n_excluded = int(adata.obs_names.isin(tag_obs_names[is_excluded]).sum())
+    n_unmatched = int((~adata.obs_names.isin(tag_obs_names)).sum())
+    if n_excluded > 0:
+        print(f"[IO] Removed {n_excluded} Multiplet/Undetermined cells")
+    if n_unmatched > 0:
+        print(f"[IO] WARNING: Removed {n_unmatched}/{adata.n_obs} cells missing from "
+              f"{os.path.basename(tag_files[0])} (다른 런의 태그 파일일 수 있음)")
 
     # Sample Tag 기반 obs_names 재생성
     filtered.obs_names = [
@@ -390,7 +550,8 @@ def load_bd_data(
             return load_10x_data(parent_dir, sample_names)
         raise FileNotFoundError(
             f"BD Rhapsody 데이터를 찾을 수 없습니다: {parent_dir}\n"
-            "Expected: *_MolsPerCell*.csv(.gz) 또는 MTX 파일 (barcodes.tsv.gz, features.tsv.gz, matrix.mtx.gz)"
+            "Expected: *_RSEC_MolsPerCell.csv(.gz), *_RSEC_MolsPerCell_MEX.zip 또는 "
+            "MTX 파일 (barcodes.tsv.gz, features.tsv.gz, matrix.mtx.gz). DBEC 표는 사용하지 않습니다."
         )
 
     print(f"[IO] Found {len(csv_files)} BD CSV file(s)")
@@ -430,10 +591,7 @@ def load_bd_data(
     if len(data_list) == 1:
         data_list = [_apply_sample_tag_filter(data_list[0], parent_dir, cell_index_prefix="BD_")]
 
-    if len(data_list) > 1:
-        adata = data_list[0].concatenate(*data_list[1:], batch_key="batch")
-    else:
-        adata = data_list[0]
+    adata = _merge_samples(data_list)
 
     print(f"[IO] BD data loaded: {adata.n_obs} cells x {adata.n_vars} genes")
     return adata

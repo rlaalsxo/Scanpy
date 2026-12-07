@@ -40,6 +40,28 @@ def save_figure(fig, save_path: str, filename: str, dpi: int = None, close: bool
         plt.close(fig)
 
 
+# 결과 플롯을 그릴 2D 지도. "umap"이 기본이고 X_flodr가 있으면 FloDR도 함께 그린다
+EMBEDDING_LABELS = {"umap": "UMAP", "flodr": "FloDR"}
+
+
+def available_embeddings(adata) -> list:
+    """adata에 계산되어 있는 결과용 2D 지도 basis 목록 (UMAP 먼저)"""
+    return [basis for basis in EMBEDDING_LABELS if f"X_{basis}" in adata.obsm]
+
+
+def embedding_filename(filename: str, basis: str) -> str:
+    """UMAP용 파일명을 basis에 맞게 변환 (UMAP은 기존 파일명 유지)
+
+    "umap_celltype.png" -> "flodr_celltype.png", "predicted_cell_types.png" -> "predicted_cell_types_flodr.png"
+    """
+    if basis == "umap":
+        return filename
+    if "umap" in filename:
+        return filename.replace("umap", basis)
+    stem, ext = os.path.splitext(filename)
+    return f"{stem}_{basis}{ext}"
+
+
 def calc_figsize(
     n_genes: int,
     n_clusters: int,

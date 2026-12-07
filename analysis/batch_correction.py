@@ -1,7 +1,7 @@
 """
 배치 보정
 
-BBKNN 기반 배치 효과 제거
+BBKNN 기반 배치 효과 제거 + FloDR 보조 임베딩
 """
 import os
 
@@ -10,6 +10,7 @@ import bbknn
 import matplotlib.pyplot as plt
 
 from config.defaults import BBKNN_NEIGHBORS_WITHIN_BATCH, NEIGHBORS
+from core.embedding import compute_flodr, prepare_flodr_input
 from core.neighbors import compute_pca, compute_neighbors, compute_clustering
 from plotting.utils import save_figure
 
@@ -83,6 +84,14 @@ def batch_correction(
     fig, ax = plt.subplots(figsize=(8, 6))
     sc.pl.umap(adata_bbknn, color="leiden", title="Leiden Clusters", show=False, ax=ax)
     save_figure(fig, save_path, "umap_leiden_clusters.png")
+
+    # 8. FloDR (BBKNN 그래프를 쓰지 못하므로 다중 배치는 Harmony 보정 PCA로 fit)
+    use_rep = prepare_flodr_input(adata_bbknn, batch_key)
+    if compute_flodr(adata_bbknn, use_rep):
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+        sc.pl.embedding(adata_bbknn, basis="flodr", color=batch_key, title=f"FloDR ({use_rep})", show=False, ax=axes[0])
+        sc.pl.embedding(adata_bbknn, basis="flodr", color="leiden", title="Leiden Clusters", show=False, ax=axes[1])
+        save_figure(fig, save_path, "flodr_sample_and_leiden.png")
 
     print(f"[BatchCorrection] Complete. Results: {save_path}")
     return adata_bbknn

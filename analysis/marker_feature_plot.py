@@ -4,6 +4,7 @@ Marker Gene Feature Plot
 마커 유전자의 UMAP 발현 시각화
 """
 import os
+import itertools
 import math
 
 import numpy as np
@@ -13,7 +14,7 @@ import matplotlib.pyplot as plt
 
 from config.defaults import MARKER_FEATURE, DEG
 from core.neighbors import detect_cluster_key, ensure_umap
-from plotting.utils import save_figure
+from plotting.utils import save_figure, available_embeddings, embedding_filename
 
 
 def marker_feature_plot(
@@ -97,12 +98,12 @@ def marker_feature_plot(
         print("[MarkerFeature] No genes to plot.")
         return adata
 
-    # 2. Feature UMAP grid
-    print("[MarkerFeature] Generating feature UMAP plots...")
+    # 2. Feature 2D 지도 grid (UMAP, FloDR)
+    print("[MarkerFeature] Generating feature embedding plots...")
     max_genes_per_page = ncols * 5  # 5행씩
     n_pages = math.ceil(len(selected_genes) / max_genes_per_page)
 
-    for page in range(n_pages):
+    for basis, page in itertools.product(available_embeddings(adata), range(n_pages)):
         start = page * max_genes_per_page
         end = min(start + max_genes_per_page, len(selected_genes))
         page_genes = selected_genes[start:end]
@@ -124,7 +125,7 @@ def marker_feature_plot(
         for i, gene in enumerate(page_genes):
             row, col = divmod(i, ncols)
             ax = axes[row, col]
-            sc.pl.umap(adata, color=gene, show=False, ax=ax, use_raw=False, frameon=False, title=gene)
+            sc.pl.embedding(adata, basis=basis, color=gene, show=False, ax=ax, use_raw=False, frameon=False, title=gene)
 
         # 빈 subplot 제거
         for i in range(n_genes, nrows * ncols):
@@ -132,7 +133,7 @@ def marker_feature_plot(
             axes[row, col].set_visible(False)
 
         suffix = f"_{page + 1}" if n_pages > 1 else ""
-        save_figure(fig, save_path, f"feature_umap{suffix}.png")
+        save_figure(fig, save_path, embedding_filename(f"feature_umap{suffix}.png", basis))
 
     # 3. Violin plot (클러스터별 발현 분포)
     if groupby is not None:

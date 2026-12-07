@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 
 from config.defaults import TRAJECTORY, NEIGHBORS
 from core.neighbors import compute_pca, compute_neighbors, compute_clustering
-from plotting.utils import save_figure
+from plotting.utils import save_figure, embedding_filename
 
 
 def _select_root_cell(adata, root_cluster=None, root_gene=None, cluster_key=None):
@@ -171,6 +171,13 @@ def trajectory_analysis(
     fig, ax = plt.subplots(figsize=(10, 8))
     sc.pl.umap(adata_traj, color="dpt_pseudotime", ax=ax, show=False, color_map="viridis", title="Diffusion Pseudotime")
     save_figure(fig, save_path, "diffusion_pseudotime_umap.png")
+
+    # FloDR는 PAGA 초기화가 없어 PAGA 오버레이는 UMAP만 그린다. 여기의 FloDR 좌표는 본 객체(배치 보정 후)의 지도다
+    if "X_flodr" in adata_traj.obsm:
+        fig, ax = plt.subplots(figsize=(10, 8))
+        sc.pl.embedding(adata_traj, basis="flodr", color="dpt_pseudotime", ax=ax, show=False,
+                        color_map="viridis", title="Diffusion Pseudotime (FloDR)")
+        save_figure(fig, save_path, embedding_filename("diffusion_pseudotime_umap.png", "flodr"))
 
     # 클러스터별 pseudotime 분포
     fig_width = max(8, n_clusters * 0.8)

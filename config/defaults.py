@@ -29,6 +29,13 @@ BBKNN_NEIGHBORS_WITHIN_BATCH = {
     0: 3,         # default
 }
 
+# FloDR 임베딩 설정 (UMAP과 함께 쓰는 보조 2D 지도)
+FLODR = {
+    "random_state": 0,
+    "fast_min_cells": 100_000,  # 이 이상이면 fast=True (약 4배 빠름, 국소 이웃 보존은 조금 낮음)
+    "max_fit_attempts": 2,      # CUDA fit이 non-finite 좌표를 내면 다시 fit (flodr 문서 권고)
+}
+
 # Trajectory 분석 설정
 TRAJECTORY = {
     "n_dcs": 15,

@@ -11,7 +11,9 @@ import matplotlib.pyplot as plt
 
 from config.defaults import DEG
 from config.species import get_species_config
-from plotting.utils import save_figure, calc_figsize, plot_gene_cluster_panels
+from plotting.utils import (
+    save_figure, calc_figsize, plot_gene_cluster_panels, available_embeddings, embedding_filename,
+)
 
 
 def deg_analysis(
@@ -157,7 +159,7 @@ def deg_analysis(
     plot_gene_cluster_panels(sc.pl.stacked_violin, adata, top_genes, groupby, save_path, "stacked_violin", n_clusters)
     plot_gene_cluster_panels(sc.pl.heatmap, adata, top_genes, groupby, save_path, "heatmap", n_clusters)
 
-    # 4-3. UMAP with cell_type
+    # 4-3. 2D 지도(UMAP, FloDR) with cell_type
     if "cell_type" in adata.obs:
         n_celltypes = adata.obs["cell_type"].nunique(dropna=True)
         base_side = 20.0
@@ -165,18 +167,19 @@ def deg_analysis(
         fig_w_umap = base_side + extra_for_legend
         fig_h_umap = base_side
 
-        with plt.rc_context({"figure.figsize": (fig_w_umap, fig_h_umap)}):
-            sc.pl.umap(adata, color="cell_type", show=False, legend_loc="right margin")
-            fig = plt.gcf()
-            ax = plt.gca()
+        for basis in available_embeddings(adata):
+            with plt.rc_context({"figure.figsize": (fig_w_umap, fig_h_umap)}):
+                sc.pl.embedding(adata, basis=basis, color="cell_type", show=False, legend_loc="right margin")
+                fig = plt.gcf()
+                ax = plt.gca()
 
-            H = fig.get_figheight()
-            W = fig.get_figwidth()
-            height_frac = 0.9
-            width_frac = height_frac * (H / W)
-            ax.set_position([0.08, 0.07, width_frac, height_frac])
+                H = fig.get_figheight()
+                W = fig.get_figwidth()
+                height_frac = 0.9
+                width_frac = height_frac * (H / W)
+                ax.set_position([0.08, 0.07, width_frac, height_frac])
 
-            save_figure(fig, save_path, "predicted_cell_types.png")
+                save_figure(fig, save_path, embedding_filename("predicted_cell_types.png", basis))
 
     print(f"[DEG] Complete. Results: {save_path}")
     return adata
