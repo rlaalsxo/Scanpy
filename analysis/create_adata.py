@@ -118,8 +118,11 @@ def create_adata(
 
     # 더블렛 제거
     n_before = adata.n_obs
-    adata = adata[adata.obs["doublet_info"] == "False", :]
+    adata = adata[adata.obs["doublet_info"] == "False", :].copy()
     print(f"[CreateAdata] Removed {n_before - adata.n_obs} doublets")
+
+    # 정규화 전 raw count 보존 (이후 X는 log-normalized로 덮어쓰인다)
+    adata.layers["counts"] = adata.X.copy()
 
     # 8. 후처리 및 시각화
     if perform_analysis:

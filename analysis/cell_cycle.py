@@ -79,6 +79,7 @@ def _compare_umap_cell_cycle_effect(adata, save_path: str, color: str = "phase")
     # Cell cycle score 회귀 제거
     adata_cc = adata.copy()
     sc.pp.regress_out(adata_cc, ["S_score", "G2M_score"])
+    sc.pp.scale(adata_cc, max_value=10)
     compute_pca(adata_cc)
     compute_neighbors(adata_cc, n_neighbors=10, n_pcs=NEIGHBORS["n_pcs"])
     sc.tl.umap(adata_cc)
@@ -135,12 +136,21 @@ def score_cell_cycle(
 
     # 2. Cell cycle score 계산
     print("[CellCycle] Scoring cell cycle...")
-    sc.pp.scale(adata, max_value=10)
-    sc.tl.score_genes_cell_cycle(adata, s_genes=s_genes, g2m_genes=g2m_genes)
+    # 스케일링은 스코어 계산용 복사본에만 적용한다. 본 객체 X를 덮어쓰면 이후 DEG·Cell Communication이
+    # 스케일된 값(음수 포함)으로 계산되어 logFC와 발현 비율이 망가진다
+    scored = adata.copy()
+    sc.pp.scale(scored, max_value=10)
+    sc.tl.score_genes_cell_cycle(scored, s_genes=s_genes, g2m_genes=g2m_genes)
+    for key in ["S_score", "G2M_score", "phase"]:
+        adata.obs[key] = scored.obs[key]
+    del scored
 
     # 3. Violin plot
-    fig, ax = plt.subplots(figsize=(10, 6))
-    sc.pl.violin(adata, ["S_score", "G2M_score"], jitter=0.4, groupby="sample", rotation=60, show=False, ax=ax)
+    # sc.pl.violin은 ax 하나에 key 하나만 그린다 (scanpy 1.9는 두 번째 key를 조용히 버렸다)
+    score_keys = ["S_score", "G2M_score"]
+    fig, axes = plt.subplots(1, len(score_keys), figsize=(14, 6))
+    for ax, key in zip(axes, score_keys):
+        sc.pl.violin(adata, key, jitter=0.4, groupby="sample", rotation=60, show=False, ax=ax)
     save_figure(fig, save_path, "violin_cell_cycle.png")
 
     # 4. Scatter plot
