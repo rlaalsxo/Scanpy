@@ -1,16 +1,16 @@
 """
 DEG 분석 및 Cell Type 예측
 
-Wilcoxon 기반 DEG + Enrichr 기반 cell type 예측
+Wilcoxon 기반 DEG + Enrichr 라이브러리(오프라인 GMT) 기반 cell type 예측
 """
 import os
 
 import scanpy as sc
-import gseapy
 import matplotlib.pyplot as plt
 
 from config.defaults import DEG
 from config.species import get_species_config
+from core.gene_sets import load_gene_set_libraries, run_enrichr
 from plotting.utils import (
     save_figure, calc_figsize, plot_gene_cluster_panels, available_embeddings, embedding_filename,
 )
@@ -74,6 +74,9 @@ def deg_analysis(
     print("[DEG] Running DEG analysis...")
     sc.tl.rank_genes_groups(adata, groupby=groupby, method=DEG["method"], key_added="wilcoxon")
     deg_df = sc.get.rank_genes_groups_df(adata, group=None, key="wilcoxon")
+    # 전체 유전자 표 (유의성 필터 전): 다른 도구나 순위 기반 GSEA 입력으로 그대로 쓸 수 있다
+    deg_df.to_csv(os.path.join(save_path, "deg_results.csv"), index=False)
+    print(f"[DEG] Saved DEG table: {len(deg_df)} rows")
     deg_df = deg_df[deg_df["pvals_adj"] < padj_threshold]
 
     if deg_df.empty:
@@ -98,10 +101,11 @@ def deg_analysis(
         print(f"[DEG] Complete. Results: {save_path}")
         return adata
 
-    print("[DEG] Predicting cell types via Enrichr...")
+    print("[DEG] Predicting cell types via Enrichr libraries...")
     sc.tl.rank_genes_groups(adata, groupby=groupby, method="wilcoxon", key_added="gsea_wilcoxon")
+    cell_type_libraries = load_gene_set_libraries(config["enrichr_libs"])
+    background = adata.var_names.tolist()
     pred = {}
-    organism = "human" if species == "human" else "mouse"
 
     for cl in adata.obs[groupby].astype("category").cat.categories:
         glist = (
@@ -115,25 +119,11 @@ def deg_analysis(
             pred[cl] = "Unassigned"
             continue
 
-        try:
-            enr = gseapy.enrichr(
-                gene_list=glist[:300],
-                gene_sets=config["enrichr_libs"],
-                organism=organism,
-                background=adata.var_names,
-                cutoff=1.0,
-                no_plot=True,
-                outdir=None,
-                verbose=False,
-            )
-            res = getattr(enr, "results", None)
-            if res is None or res.shape[0] == 0:
-                pred[cl] = "Unassigned"
-                continue
-            res = res.sort_values("P-value")
-            pred[cl] = res["Term"].iloc[0]
-        except Exception:
+        res = run_enrichr(glist[:300], cell_type_libraries, background)
+        if res is None:
             pred[cl] = "Unassigned"
+            continue
+        pred[cl] = res.sort_values("P-value")["Term"].iloc[0]
 
     adata.obs["cell_type"] = adata.obs[groupby].map(pred)
     print("[DEG] Cell type prediction complete.")

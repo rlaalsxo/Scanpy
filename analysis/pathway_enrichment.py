@@ -1,23 +1,23 @@
 """
-GSEA Enrichment 분석
+Pathway enrichment 분석 (ORA)
 
-DEG 결과 기반 GO/KEGG pathway enrichment
+클러스터별 유의한 DEG 목록으로 GO/KEGG over-representation 검정을 한다 (순위 기반 GSEA가 아니다).
 """
 import os
 
 import numpy as np
 import pandas as pd
 import scanpy as sc
-import gseapy
 import matplotlib.pyplot as plt
 
-from config.defaults import GSEA, DEG
+from config.defaults import PATHWAY_ENRICHMENT
 from config.species import get_species_config
+from core.gene_sets import load_gene_set_libraries, run_enrichr
 from core.neighbors import detect_cluster_key
 from plotting.utils import save_figure
 
 
-def gsea_enrichment(
+def pathway_enrichment(
     adata,
     save_path: str,
     species: str = "human",
@@ -25,7 +25,7 @@ def gsea_enrichment(
     top_n_pathways: int = None,
 ) -> sc.AnnData:
     """
-    GSEA Enrichment 분석
+    클러스터별 pathway ORA
 
     Parameters
     ----------
@@ -42,40 +42,35 @@ def gsea_enrichment(
     os.makedirs(save_path, exist_ok=True)
 
     if not adata.uns.get("is_standard_symbol", True):
-        print("[GSEA] 비표준 유전자 심볼 → GSEA Enrichment 분석 스킵")
+        print("[ORA] 비표준 유전자 심볼 → Pathway enrichment 분석 스킵")
         return adata
 
     if padj_threshold is None:
-        padj_threshold = GSEA["padj_threshold"]
+        padj_threshold = PATHWAY_ENRICHMENT["padj_threshold"]
     if top_n_pathways is None:
-        top_n_pathways = GSEA["top_n_pathways"]
+        top_n_pathways = PATHWAY_ENRICHMENT["top_n_pathways"]
 
-    config = get_species_config(species)
-    gene_sets = config.get("gsea_gene_sets", ["GO_Biological_Process_2023", "KEGG_2021_Human"])
-    organism = "human" if species == "human" else "mouse"
+    gene_set_names = get_species_config(species)["pathway_gene_sets"]
 
     # 1. DEG 결과 확인
     deg_key = "wilcoxon"
     if deg_key not in adata.uns:
-        raise ValueError("[GSEA] DEG results not found. Run DEG analysis (Step 4) first.")
+        raise ValueError("[ORA] DEG results not found. Run DEG analysis (Step 4) first.")
 
-    groupby = None
-    if "cell_type" in adata.obs:
-        groupby = detect_cluster_key(adata)
-    else:
-        groupby = detect_cluster_key(adata)
-
+    groupby = detect_cluster_key(adata)
     if groupby is None:
-        raise ValueError("[GSEA] No cluster key found in adata.obs.")
+        raise ValueError("[ORA] No cluster key found in adata.obs.")
 
     clusters = adata.obs[groupby].astype("category").cat.categories
-    print(f"[GSEA] groupby: {groupby}, clusters: {len(clusters)}")
-    print(f"[GSEA] Gene sets: {gene_sets}")
+    print(f"[ORA] groupby: {groupby}, clusters: {len(clusters)}")
+    print(f"[ORA] Gene sets: {gene_set_names}")
+    libraries = load_gene_set_libraries(gene_set_names)
+    background = adata.var_names.tolist()
 
-    # 2. 클러스터별 Enrichr 실행
+    # 2. 클러스터별 ORA 실행
     all_results = []
     for cl in clusters:
-        print(f"[GSEA] Processing cluster {cl}...")
+        print(f"[ORA] Processing cluster {cl}...")
         glist = (
             sc.get.rank_genes_groups_df(adata, group=cl, key=deg_key)
             .query("pvals_adj < @padj_threshold")["names"]
@@ -86,47 +81,33 @@ def gsea_enrichment(
         )
 
         if len(glist) == 0:
-            print(f"[GSEA] Cluster {cl}: no significant DEGs, skipping.")
+            print(f"[ORA] Cluster {cl}: no significant DEGs, skipping.")
             continue
 
-        try:
-            enr = gseapy.enrichr(
-                gene_list=glist[:300],
-                gene_sets=gene_sets,
-                organism=organism,
-                background=adata.var_names,
-                cutoff=1.0,
-                no_plot=True,
-                outdir=None,
-                verbose=False,
-            )
-            res = getattr(enr, "results", None)
-            if res is not None and len(res) > 0:
-                res = res.copy()
-                res["cluster"] = cl
-                all_results.append(res)
-        except Exception as e:
-            print(f"[GSEA] Cluster {cl} failed: {e}")
+        res = run_enrichr(glist[:300], libraries, background)
+        if res is not None:
+            res["cluster"] = cl
+            all_results.append(res)
 
     if not all_results:
-        print("[GSEA] No enrichment results found.")
+        print("[ORA] No enrichment results found.")
         return adata
 
     results_df = pd.concat(all_results, ignore_index=True)
     results_df = results_df.sort_values("Adjusted P-value")
-    print(f"[GSEA] Result columns: {list(results_df.columns)}")
+    print(f"[ORA] Result columns: {list(results_df.columns)}")
 
     # 3. 결과 저장
-    results_df.to_csv(os.path.join(save_path, "gsea_results.csv"), index=False)
-    print(f"[GSEA] Total enrichment results: {len(results_df)}")
+    results_df.to_csv(os.path.join(save_path, "ora_results.csv"), index=False)
+    print(f"[ORA] Total enrichment results: {len(results_df)}")
 
     # 유의한 결과만 필터
     sig_results = results_df[results_df["Adjusted P-value"] < padj_threshold].copy()
-    print(f"[GSEA] Significant results (padj < {padj_threshold}): {len(sig_results)}")
+    print(f"[ORA] Significant results (padj < {padj_threshold}): {len(sig_results)}")
 
     # 4. 시각화
     # 4-1. 클러스터별 상위 pathway barplot
-    print("[GSEA] Generating top pathways barplot...")
+    print("[ORA] Generating top pathways barplot...")
     fig, axes = plt.subplots(
         len(clusters), 1,
         figsize=(12, max(4, len(clusters) * 3)),
@@ -151,11 +132,11 @@ def gsea_enrichment(
         ax.set_title(f"Cluster {cl}")
         ax.invert_yaxis()
     plt.tight_layout()
-    save_figure(fig, save_path, "gsea_top_pathways.png")
+    save_figure(fig, save_path, "ora_top_pathways.png")
 
     # 4-2. 클러스터 × pathway 히트맵
     if not sig_results.empty:
-        print("[GSEA] Generating pathway heatmap...")
+        print("[ORA] Generating pathway heatmap...")
         top_terms = sig_results.groupby("Term")["Adjusted P-value"].min().nsmallest(top_n_pathways * 2).index
         heatmap_data = sig_results[sig_results["Term"].isin(top_terms)].pivot_table(
             index="Term", columns="cluster", values="Adjusted P-value", aggfunc="min"
@@ -171,11 +152,11 @@ def gsea_enrichment(
         ax.set_xlabel("Cluster")
         ax.set_title("Pathway Enrichment (-log10 Adjusted P-value)")
         plt.colorbar(im, ax=ax, label="-log10(padj)")
-        save_figure(fig, save_path, "gsea_heatmap.png")
+        save_figure(fig, save_path, "ora_heatmap.png")
 
     # 4-3. Dotplot
     if not sig_results.empty:
-        print("[GSEA] Generating dotplot...")
+        print("[ORA] Generating dotplot...")
         top_terms = sig_results.groupby("Term")["Adjusted P-value"].min().nsmallest(top_n_pathways).index
         dot_data = sig_results[sig_results["Term"].isin(top_terms)].copy()
 
@@ -213,7 +194,7 @@ def gsea_enrichment(
         sm = plt.cm.ScalarMappable(cmap="Reds", norm=plt.Normalize(0, dot_data["neg_log_padj"].max()))
         sm.set_array([])
         plt.colorbar(sm, ax=ax, label="-log10(padj)")
-        save_figure(fig, save_path, "gsea_dotplot.png")
+        save_figure(fig, save_path, "ora_dotplot.png")
 
-    print(f"[GSEA] Complete. Results: {save_path}")
+    print(f"[ORA] Complete. Results: {save_path}")
     return adata

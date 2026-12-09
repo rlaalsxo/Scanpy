@@ -23,7 +23,7 @@ SPECIES_CONFIG = {
         # BioMart
         "biomart_org": "hsapiens",
 
-        # Enrichr libraries for cell type prediction
+        # Enrichr libraries for cell type prediction (input/gene_sets/<이름>.gmt)
         "enrichr_libs": [
             "CellMarker_Augmented_2021",
             "PanglaoDB_Augmented_2021",
@@ -32,8 +32,8 @@ SPECIES_CONFIG = {
             "Azimuth_Cell_Types_2021",
         ],
 
-        # GSEA gene sets
-        "gsea_gene_sets": [
+        # Pathway enrichment (ORA) gene sets
+        "pathway_gene_sets": [
             "GO_Biological_Process_2023",
             "GO_Cellular_Component_2023",
             "KEGG_2021_Human",
@@ -60,15 +60,15 @@ SPECIES_CONFIG = {
         # BioMart
         "biomart_org": "mmusculus",
 
-        # Enrichr libraries for cell type prediction
+        # Enrichr libraries for cell type prediction (input/gene_sets/<이름>.gmt)
         "enrichr_libs": [
             "Tabula_Muris",
             "Mouse_Gene_Atlas",
             "PanglaoDB_Augmented_2021",
         ],
 
-        # GSEA gene sets
-        "gsea_gene_sets": [
+        # Pathway enrichment (ORA) gene sets
+        "pathway_gene_sets": [
             "GO_Biological_Process_2023",
             "GO_Cellular_Component_2023",
             "KEGG_2019_Mouse",

@@ -13,7 +13,7 @@ from analysis import (
     deg_analysis,
     trajectory_analysis,
     cellcell_communication,
-    gsea_enrichment,
+    pathway_enrichment,
     pseudotime_expression,
     cell_proportion_analysis,
     marker_feature_plot,
@@ -38,7 +38,7 @@ def main():
     parser.add_argument("--run_4", action="store_true", help="DEG 분석 실행")
     parser.add_argument("--run_5", action="store_true", help="Trajectory 분석 실행")
     parser.add_argument("--run_6", action="store_true", help="Cell-Cell Communication 분석 실행")
-    parser.add_argument("--run_7", action="store_true", help="GSEA Enrichment 분석 실행")
+    parser.add_argument("--run_7", action="store_true", help="Pathway enrichment (ORA) 분석 실행")
     parser.add_argument("--run_8", action="store_true", help="Pseudotime Gene Expression 분석 실행")
     parser.add_argument("--run_9", action="store_true", help="Cell Proportion 분석 실행")
     parser.add_argument("--run_10", action="store_true", help="Marker Gene Feature Plot 실행")
@@ -150,18 +150,18 @@ def main():
         print("Step 6 skipped")
 
     # =========================================================================
-    # Step 7: GSEA Enrichment (선택 실행, Step 4 필요)
+    # Step 7: Pathway Enrichment, ORA (선택 실행, Step 4 필요)
     # =========================================================================
     if args.run_7:
         print("=" * 60)
-        print("Step 7: GSEA Enrichment Analysis")
+        print("Step 7: Pathway Enrichment Analysis (ORA)")
         print("=" * 60)
         if "wilcoxon" not in adata.uns:
-            print("[GSEA] Skipped: DEG results not found. Run with --run_4 first.")
+            print("[ORA] Skipped: DEG results not found. Run with --run_4 first.")
         else:
-            adata = gsea_enrichment(
+            adata = pathway_enrichment(
                 adata,
-                save_path=os.path.join(save_path, "GSEA"),
+                save_path=os.path.join(save_path, "PathwayEnrichment"),
                 species=args.species,
             )
     else:
